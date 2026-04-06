@@ -1,0 +1,10 @@
+node_modules/
+.run/
+*.log
+*.pid
+*.tmp
+dist/
+coverage/
+
+# Local runtime/state generated outside the repo
+.env*

@@ -1,0 +1,35 @@
+{
+  "name": "telegram-codex-bridge",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Telegram remote-control bridge for Codex CLI app-server",
+  "main": "src/index.js",
+  "author": "Linh Bui <chillinh.page@gmail.com> (https://github.com/chillinh)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chillinh/telegram-codex-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chillinh/telegram-codex-bridge/issues"
+  },
+  "homepage": "https://github.com/chillinh/telegram-codex-bridge#readme",
+  "keywords": [
+    "codex",
+    "telegram",
+    "bridge",
+    "windows",
+    "codex-manager"
+  ],
+  "scripts": {
+    "start": "node ./src/index.js run",
+    "approve": "node ./src/index.js approve",
+    "setup": "powershell -ExecutionPolicy Bypass -File ./scripts/setup.ps1"
+  },
+  "dependencies": {
+    "electron": "^39.8.5",
+    "ws": "^8.19.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
