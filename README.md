@@ -20,9 +20,10 @@ Everything else is grouped into `src/` and `scripts/`.
 ## What It Does
 
 - chat with Codex from Telegram
-- keep a live local mirror console open at the same time
+- optionally run a live local mirror console at the same time
 - switch workspace, session, model, mode, and permission
 - restart the runtime from Telegram
+- pause the whole bridge with `/shutdown` and resume it with `/start`
 - show account and quota status from Codex Manager
 - switch Codex accounts from Telegram when Codex Manager data is available
 
@@ -102,6 +103,7 @@ Approves a Telegram pairing code. You can either:
 
 ## Telegram Commands
 
+- `/start`
 - `/menu`
 - `/help`
 - `/status`
@@ -117,18 +119,31 @@ Approves a Telegram pairing code. You can either:
 - `/new_session`
 - `/restart`
 - `/stop`
+- `/shutdown`
 - `/pair`
 
 ## Main Features
 
 ### Local Mirror Console
 
-The bridge opens a second console window that mirrors runtime activity. You can:
+The bridge can open a second console window that mirrors runtime activity.
+
+- set `ENABLE_LOCAL_MIRROR=1` to auto-open it
+- or launch it manually with `.\scripts\launch-console.cmd`
+- or keep it disabled for a cleaner background setup
+
+When the mirror is running, you can:
 
 - watch prompts coming from Telegram
 - watch assistant replies
 - inspect tool and activity events
 - send prompts locally into the same runtime
+
+### Pause vs Stop
+
+- `/stop` interrupts only the current turn
+- `/shutdown` pauses the whole bridge and blocks new prompts or mutating actions
+- `/start` resumes the paused bridge and opens a fresh runtime session
 
 ### Permission Modes
 
@@ -160,9 +175,18 @@ Required:
 Optional:
 
 - `CODEX_HOME`
+- `CODEX_TELEGRAM_BRIDGE_STATE_DIR`
+- `ENABLE_LOCAL_MIRROR`
+- `CODEX_MIRROR_HOST`
+- `CODEX_MIRROR_PORT`
 - `CODEX_MANAGER_STATE_PATH`
 - `CODEX_MANAGER_ELECTRON_USER_DATA_DIR`
 - `TELEGRAM_BRIDGE_ELECTRON_CLI`
+
+Wrapper defaults:
+
+- state is stored in `.\.state`
+- mirror auto-open is disabled with `ENABLE_LOCAL_MIRROR=0`
 
 `setup.cmd` already handles `TELEGRAM_BOT_TOKEN` for most users.
 
@@ -221,6 +245,7 @@ This repo excludes:
 
 - `node_modules/`
 - `.run/`
+- `.state/`
 - `*.log`
 - `.env*`
 
@@ -242,7 +267,7 @@ node --check .\src\codex-manager-electron-helper.js
 
 ### Muc tieu
 
-Du an nay dung de dieu khien `codex app-server` tren may Windows bang Telegram, dong thoi van mo duoc mot cua so local mirror de xem session dang chay that.
+Du an nay dung de dieu khien `codex app-server` tren may Windows bang Telegram, va co the mo them local mirror neu ban muon theo doi session dang chay.
 
 ### Cach dung don gian cho nguoi dung
 
@@ -253,6 +278,18 @@ Du an nay dung de dieu khien `codex app-server` tren may Windows bang Telegram, 
 5. Bam `approve-pair.cmd`
 6. Dan ma pair vao cua so vua mo
 7. Gui `/menu` tren Telegram la dung duoc
+
+### Tat va bat lai bot
+
+- `/stop`: chi dung turn dang chay
+- `/shutdown`: tam dung toan bo bot
+- `/start`: bat lai bot sau khi pause
+
+### Mirror console va state mac dinh
+
+- Bot khong tu mo mirror console nua, tru khi ban set `ENABLE_LOCAL_MIRROR=1`
+- Neu can, ban co the chay tay `.\scripts\launch-console.cmd`
+- State mac dinh cua ban release duoc dat trong `.\.state`
 
 ### Codex Manager co bat buoc khong
 
@@ -298,6 +335,8 @@ git push origin v0.1.0
 - `/permission full_access`: chuyen sang full access
 - `/set_workspace D:\project`: doi thu muc lam viec
 - `/restart`: restart runtime va tao session moi
+- `/shutdown`: pause toan bo bot
+- `/start`: resume bot sau khi pause
 
 ## Author
 

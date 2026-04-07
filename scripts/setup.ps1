@@ -60,6 +60,15 @@ if ($shouldUpdateToken) {
   Write-Host "Keeping the existing TELEGRAM_BOT_TOKEN."
 }
 
+$defaultStateDir = Join-Path $repoRoot ".state"
+if ([string]::IsNullOrWhiteSpace($env:CODEX_TELEGRAM_BRIDGE_STATE_DIR)) {
+  $env:CODEX_TELEGRAM_BRIDGE_STATE_DIR = $defaultStateDir
+}
+
+if ([string]::IsNullOrWhiteSpace($env:ENABLE_LOCAL_MIRROR)) {
+  $env:ENABLE_LOCAL_MIRROR = "0"
+}
+
 if (Confirm-Yes "Start the Telegram bridge now?" $true) {
   Start-Process -FilePath (Join-Path $repoRoot "start.cmd") -WorkingDirectory $repoRoot | Out-Null
   Write-Host "Started the bridge in a new console window."
@@ -72,4 +81,7 @@ Write-Host "2. Run approve-pair.cmd and paste the pairing code"
 Write-Host "3. Send /menu in Telegram and start chatting"
 Write-Host ""
 Write-Host "Optional:"
+Write-Host "- Default local state folder: $defaultStateDir"
+Write-Host "- Mirror console auto-open is disabled by default (ENABLE_LOCAL_MIRROR=0)"
+Write-Host "- Set CODEX_MIRROR_PORT if you run multiple bridge bots on one machine"
 Write-Host "- Run .\\scripts\\register-startup-task.ps1 to auto-start at Windows logon"

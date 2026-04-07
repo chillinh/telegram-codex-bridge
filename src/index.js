@@ -72,13 +72,21 @@ const UPDATE_TIMEOUT_SECONDS = 30;
 const TYPING_REFRESH_MS = 4000;
 const EDIT_REFRESH_MS = 1200;
 const TURN_TIMEOUT_MS = 15 * 60 * 1000;
-const MIRROR_HOST = "127.0.0.1";
-const MIRROR_PORT = 47655;
+const MIRROR_HOST = coerceMirrorHost(process.env.CODEX_MIRROR_HOST);
+const MIRROR_PORT = coerceMirrorPort(process.env.CODEX_MIRROR_PORT);
+const PROJECT_ROOT = path.resolve(__dirname, "..");
 
-const DEFAULT_STATE_DIR = path.join(os.homedir(), ".codex-telegram-bridge");
+const STATE_DIR_OVERRIDE = typeof process.env.CODEX_TELEGRAM_BRIDGE_STATE_DIR === "string"
+  ? process.env.CODEX_TELEGRAM_BRIDGE_STATE_DIR.trim()
+  : "";
+const DEFAULT_STATE_DIR = STATE_DIR_OVERRIDE
+  ? path.resolve(STATE_DIR_OVERRIDE)
+  : path.join(os.homedir(), ".codex-telegram-bridge");
 const STATE_FILE = path.join(DEFAULT_STATE_DIR, "state.json");
 const LOG_FILE = path.join(DEFAULT_STATE_DIR, "bridge.log");
-const PROJECT_ROOT = path.resolve(__dirname, "..");
+const RUN_DIR = path.join(PROJECT_ROOT, ".run");
+const PAUSED_FLAG_FILE = path.join(RUN_DIR, "paused.flag");
+const SHUTDOWN_FLAG_FILE = path.join(RUN_DIR, "shutdown.flag");
 const LOCAL_ELECTRON_CLI = path.join(PROJECT_ROOT, "node_modules", "electron", "cli.js");
 const CODEX_MANAGER_HELPER = path.join(__dirname, "codex-manager-electron-helper.js");
 
@@ -89,6 +97,34 @@ function ensureParentDir(filePath) {
 function appendLog(message) {
   ensureParentDir(LOG_FILE);
   fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${message}\n`, "utf8");
+}
+
+function ensureRunDir() {
+  fs.mkdirSync(RUN_DIR, { recursive: true });
+}
+
+function syncFlagFile(filePath, enabled, contents = "") {
+  ensureRunDir();
+  if (enabled) {
+    fs.writeFileSync(filePath, contents || "1\n", "utf8");
+    return;
+  }
+  if (fs.existsSync(filePath)) {
+    fs.rmSync(filePath, { force: true });
+  }
+}
+
+function coerceMirrorHost(value) {
+  const normalized = typeof value === "string" ? value.trim() : "";
+  return normalized || "127.0.0.1";
+}
+
+function coerceMirrorPort(value) {
+  const numeric = Number(value);
+  if (Number.isInteger(numeric) && numeric >= 1 && numeric <= 65535) {
+    return numeric;
+  }
+  return 47655;
 }
 
 function isPlainObject(value) {
@@ -119,15 +155,40 @@ function getAccessModeOption(mode) {
   return ACCESS_MODE_OPTIONS.find((option) => option.id === normalized || option.aliases.includes(normalized)) || ACCESS_MODE_OPTIONS[0];
 }
 
+function createEmptyPauseState() {
+  return {
+    enabled: false,
+    pausedBy: null,
+    pausedAt: null,
+  };
+}
+
+function normalizePauseState(value) {
+  if (!isPlainObject(value) || value.enabled !== true) {
+    return createEmptyPauseState();
+  }
+
+  return {
+    enabled: true,
+    pausedBy: normalizeUserId(value.pausedBy),
+    pausedAt: coerceTrimmedString(value.pausedAt) || new Date().toISOString(),
+  };
+}
+
+function createDefaultState() {
+  return {
+    approvedUserIds: [],
+    pendingPairingsByCode: {},
+    preferencesByUserId: {},
+    chatByUserId: {},
+    bridgePaused: createEmptyPauseState(),
+  };
+}
+
 function loadState() {
   ensureParentDir(STATE_FILE);
   if (!fs.existsSync(STATE_FILE)) {
-    return {
-      approvedUserIds: [],
-      pendingPairingsByCode: {},
-      preferencesByUserId: {},
-      chatByUserId: {},
-    };
+    return createDefaultState();
   }
 
   try {
@@ -137,21 +198,27 @@ function loadState() {
       pendingPairingsByCode: isPlainObject(parsed.pendingPairingsByCode) ? parsed.pendingPairingsByCode : {},
       preferencesByUserId: isPlainObject(parsed.preferencesByUserId) ? parsed.preferencesByUserId : {},
       chatByUserId: isPlainObject(parsed.chatByUserId) ? parsed.chatByUserId : {},
+      bridgePaused: normalizePauseState(parsed.bridgePaused),
     };
   } catch (error) {
     appendLog(`state_read_error ${String(error && error.message || error)}`);
-    return {
-      approvedUserIds: [],
-      pendingPairingsByCode: {},
-      preferencesByUserId: {},
-      chatByUserId: {},
-    };
+    return createDefaultState();
   }
 }
 
 function saveState(state) {
   ensureParentDir(STATE_FILE);
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+  const normalizedState = {
+    ...createDefaultState(),
+    ...state,
+    bridgePaused: normalizePauseState(state && state.bridgePaused),
+  };
+  fs.writeFileSync(STATE_FILE, JSON.stringify(normalizedState, null, 2), "utf8");
+  syncFlagFile(
+    PAUSED_FLAG_FILE,
+    normalizedState.bridgePaused.enabled,
+    JSON.stringify(normalizedState.bridgePaused, null, 2)
+  );
 }
 
 function mutateState(mutator) {
@@ -195,6 +262,78 @@ function setChatBinding(userId, chatId) {
 function getChatBinding(userId) {
   const state = loadState();
   return state.chatByUserId[normalizeUserId(userId)] || null;
+}
+
+function getBridgePauseState() {
+  return normalizePauseState(loadState().bridgePaused);
+}
+
+function isBridgePaused() {
+  return getBridgePauseState().enabled;
+}
+
+function setBridgePauseState(enabled, pausedBy = null) {
+  const normalizedUserId = normalizeUserId(pausedBy);
+  const pauseState = enabled
+    ? {
+        enabled: true,
+        pausedBy: normalizedUserId,
+        pausedAt: new Date().toISOString(),
+      }
+    : createEmptyPauseState();
+
+  mutateState((state) => {
+    state.bridgePaused = pauseState;
+    return state;
+  });
+
+  return pauseState;
+}
+
+function resolveStoredWorkspace(candidate) {
+  const raw = coerceTrimmedString(candidate);
+  if (raw && fs.existsSync(raw) && fs.statSync(raw).isDirectory()) {
+    return path.resolve(raw);
+  }
+  return process.cwd();
+}
+
+function resolveStoredModel(candidate) {
+  const normalized = coerceTrimmedString(candidate);
+  if (MODEL_OPTIONS.some((option) => option.id === normalized)) {
+    return normalized;
+  }
+  return MODEL_OPTIONS[0].id;
+}
+
+function resolveStoredMode(candidate) {
+  const normalized = coerceTrimmedString(candidate);
+  if (MODE_OPTIONS.some((option) => option.id === normalized)) {
+    return normalized;
+  }
+  return MODE_OPTIONS[0].id;
+}
+
+function resolveStoredAccessMode(candidate) {
+  return getAccessModeOption(candidate).id;
+}
+
+function buildStoredStatus(userId) {
+  const preferences = getUserPreference(userId);
+  const pauseState = getBridgePauseState();
+
+  return {
+    model: resolveStoredModel(preferences.model),
+    mode: resolveStoredMode(preferences.mode),
+    accessMode: resolveStoredAccessMode(preferences.accessMode),
+    threadId: coerceTrimmedString(preferences.threadId),
+    turnId: null,
+    cwd: resolveStoredWorkspace(preferences.cwd),
+    sessionPath: coerceTrimmedString(preferences.sessionPath),
+    pendingApprovals: 0,
+    threadStatus: pauseState.enabled ? "paused" : "idle",
+    bridgePaused: pauseState.enabled,
+  };
 }
 
 function buildRecentWorkspaces(current, nextWorkspace) {
@@ -438,7 +577,7 @@ async function runCodexManagerHelper(action, args = []) {
   const electronCliPath = resolveLocalElectronCli();
   if (!fs.existsSync(electronCliPath)) {
     throw new Error(
-      `Electron CLI not found: ${electronCliPath}. Run npm install in the bridge folder first.`
+      `Electron CLI not found: ${electronCliPath}. Run npm install in the project folder first.`
     );
   }
   if (!fs.existsSync(CODEX_MANAGER_HELPER)) {
@@ -569,6 +708,7 @@ function buildAccountsKeyboard(accounts, activeAccountId) {
 function formatStatusText(status, accountContext = null) {
   const lines = [
     "Codex Telegram status:",
+    `- Bridge paused: ${status.bridgePaused ? "yes" : "no"}`,
     `- Model: ${status.model}`,
     `- Mode: ${status.mode}`,
     `- Permission: ${status.accessMode || "default"}`,
@@ -606,6 +746,7 @@ function formatStatusText(status, accountContext = null) {
 function formatHelpText() {
   return [
     "Lenh Telegram co san:",
+    "/start - mo bot, va neu dang pause thi bat lai",
     "/menu - mo menu nhanh",
     "/status - xem model, mode, permission, thread, workspace, quota",
     "/models - chon model",
@@ -618,10 +759,12 @@ function formatHelpText() {
     "/new_session - tao thread moi",
     "/restart - restart runtime Codex hien tai",
     "/stop - yeu cau dung turn dang chay",
+    "/shutdown - tam dung bot cho den khi gui /start",
     "/pair - lay ma pair",
     "/help - xem huong dan nay",
     "",
     "Sau khi pair xong, moi tin nhan text se duoc gui vao Codex CLI.",
+    "Luu y: /stop chi dung turn hien tai, /shutdown moi la tam dung toan bo bot.",
   ].join("\n");
 }
 
@@ -702,6 +845,7 @@ class TelegramApi {
         { command: "new_session", description: "Tao thread moi" },
         { command: "restart", description: "Restart runtime Codex hien tai" },
         { command: "stop", description: "Dung turn dang chay" },
+        { command: "shutdown", description: "Tam dung bot den khi /start" },
         { command: "pair", description: "Lay ma pair cho Telegram" }
       ],
     });
@@ -1103,6 +1247,8 @@ class CodexRuntime extends EventEmitter {
       model: this.model,
       mode: this.mode,
       accessMode: this.accessMode,
+      threadId,
+      sessionPath: this.sessionPath,
       recentWorkspaces: buildRecentWorkspaces(getUserPreference(this.userId).recentWorkspaces, this.cwd),
     });
     return { id: threadId, thread };
@@ -1625,7 +1771,7 @@ class LocalMirrorServer {
       this.send(socket, {
         type: "status",
         userId,
-        status: this.bridge.getRuntime(userId).getStatus(),
+        status: this.bridge.getStatusSnapshotForUser(userId),
       });
     } else {
       this.send(socket, {
@@ -1679,7 +1825,7 @@ class LocalMirrorServer {
         this.send(socket, {
           type: "status",
           userId,
-          status: this.bridge.getRuntime(userId).getStatus(),
+          status: this.bridge.getStatusSnapshotForUser(userId),
         });
       }
       return;
@@ -1697,7 +1843,7 @@ class LocalMirrorServer {
         this.send(socket, {
           type: "status",
           userId: result.userId,
-          status: this.bridge.getRuntime(result.userId).getStatus(),
+          status: this.bridge.getStatusSnapshotForUser(result.userId),
         });
       }
     }
@@ -1714,6 +1860,8 @@ class LocalMirrorServer {
       "/new_session",
       "/restart",
       "/stop",
+      "/shutdown",
+      "/start",
       "/models",
       "/model <id>",
       "/mode <default|plan>",
@@ -1766,14 +1914,24 @@ class TelegramCodexBridge {
     this.consoleServer = new LocalMirrorServer(this);
   }
 
-  getRuntime(userId) {
+  getExistingRuntime(userId) {
     const normalized = normalizeUserId(userId);
     const existing = this.runtimes.get(normalized);
-    if (existing && !existing.isClosed()) {
-      return existing;
+    if (!existing) {
+      return null;
     }
-    if (existing) {
+    if (existing.isClosed()) {
       this.runtimes.delete(normalized);
+      return null;
+    }
+    return existing;
+  }
+
+  getRuntime(userId) {
+    const normalized = normalizeUserId(userId);
+    const existing = this.getExistingRuntime(normalized);
+    if (existing) {
+      return existing;
     }
 
     const runtime = new CodexRuntime({ userId: normalized });
@@ -1851,16 +2009,68 @@ class TelegramCodexBridge {
     return normalizeUserId(state.approvedUserIds[0]) || null;
   }
 
+  isPaused() {
+    return isBridgePaused();
+  }
+
+  getStatusSnapshotForUser(userId) {
+    const runtime = this.getExistingRuntime(userId);
+    if (runtime) {
+      return {
+        ...runtime.getStatus(),
+        bridgePaused: false,
+      };
+    }
+    return buildStoredStatus(userId);
+  }
+
+  makeWorkspaceChoicesForUser(userId) {
+    const currentStatus = this.getStatusSnapshotForUser(userId);
+    const preferences = getUserPreference(userId);
+    const candidates = [
+      currentStatus.cwd,
+      ...(Array.isArray(preferences.recentWorkspaces) ? preferences.recentWorkspaces : []),
+      process.cwd(),
+      path.join(process.cwd(), "remodex"),
+      path.join(process.cwd(), "telegram-codex-bridge"),
+    ];
+
+    return candidates
+      .map((candidate) => coerceTrimmedString(candidate))
+      .filter((candidate, index, arr) => candidate && arr.indexOf(candidate) === index)
+      .map((candidate) => path.resolve(candidate))
+      .filter((candidate, index, arr) => arr.indexOf(candidate) === index)
+      .filter((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).isDirectory())
+      .slice(0, 8);
+  }
+
+  buildPausedTextForUser(userId) {
+    const status = this.getStatusSnapshotForUser(userId);
+    return [
+      "Bot dang tam dung. Gui /start de bat lai.",
+      `Workspace hien tai: ${status.cwd}`,
+      `Model: ${status.model}`,
+      `Mode: ${status.mode}`,
+      `Permission: ${status.accessMode || "default"}`,
+    ].join("\n");
+  }
+
   async buildStatusTextForUser(userId) {
     this.rememberActiveUser(userId);
-    const runtime = this.getRuntime(userId);
     let accountContext = null;
     try {
       accountContext = resolveActiveCodexManagerAccount();
     } catch (error) {
       appendLog(`codex_manager_status_error error=${formatRuntimeError(error)}`);
     }
-    return formatStatusText(runtime.getStatus(), accountContext);
+    const status = this.getStatusSnapshotForUser(userId);
+    const lines = [];
+    if (status.bridgePaused) {
+      lines.push("Bot dang tam dung. Gui /start de bat lai.");
+      lines.push("");
+    }
+    lines.push(formatStatusText(status, accountContext));
+    return lines.join("\n");
   }
 
   listAccountsForUser() {
@@ -2000,6 +2210,118 @@ class TelegramCodexBridge {
     throw lastError || new Error("Failed to restart runtime.");
   }
 
+  async pauseBridge(userId) {
+    this.rememberActiveUser(userId);
+    const normalized = normalizeUserId(userId);
+    if (this.isPaused()) {
+      return this.buildPausedTextForUser(userId);
+    }
+
+    const status = this.getStatusSnapshotForUser(userId);
+
+    for (const runtime of this.runtimes.values()) {
+      try {
+        await runtime.stopActiveTurn();
+      } catch (error) {
+        appendLog(`pause_stop_turn_error user=${runtime.userId} error=${formatRuntimeError(error)}`);
+      }
+    }
+
+    for (const runtime of this.runtimes.values()) {
+      runtime.shutdown();
+    }
+    this.runtimes.clear();
+
+    setBridgePauseState(true, normalized);
+
+    const text = [
+      "Bot da tam dung.",
+      "Gui /start de bat lai.",
+      `Workspace cuoi: ${status.cwd}`,
+      `Model: ${status.model}`,
+      `Permission: ${status.accessMode || "default"}`,
+    ].join("\n");
+
+    this.consoleServer.broadcastEvent(normalized, "bridgePaused", text);
+    this.consoleServer.broadcastStatus(normalized, this.getStatusSnapshotForUser(userId));
+    return text;
+  }
+
+  async resumeBridgeForUser(userId) {
+    this.rememberActiveUser(userId);
+    const normalized = normalizeUserId(userId);
+    const previousPauseState = getBridgePauseState();
+    if (!previousPauseState.enabled) {
+      return this.replyMainMenuText(userId);
+    }
+
+    setBridgePauseState(false);
+
+    try {
+      const runtime = this.getRuntime(userId);
+      const session = await runtime.newSession();
+      const text = [
+        "Bot da bat lai.",
+        `Workspace hien tai: ${runtime.cwd}`,
+        `Model: ${runtime.model}`,
+        `Mode: ${runtime.mode}`,
+        `Permission: ${runtime.accessMode || "default"}`,
+        `Thread moi: ${session.id}`,
+        `Session file: ${runtime.sessionPath || "unknown"}`,
+        "Gui /menu de mo menu.",
+      ].join("\n");
+
+      this.consoleServer.broadcastEvent(normalized, "bridgeResumed", text);
+      this.consoleServer.broadcastStatus(normalized, runtime.getStatus());
+      return text;
+    } catch (error) {
+      appendLog(`bridge_resume_error user=${normalized} error=${formatRuntimeError(error)}`);
+      setBridgePauseState(true, previousPauseState.pausedBy || normalized);
+      const runtime = this.getExistingRuntime(userId);
+      if (runtime) {
+        runtime.shutdown();
+        this.runtimes.delete(normalized);
+      }
+      throw error;
+    }
+  }
+
+  replyMainMenuText(userId) {
+    const status = this.getStatusSnapshotForUser(userId);
+    let accountContext = null;
+    try {
+      accountContext = resolveActiveCodexManagerAccount();
+    } catch (error) {
+      appendLog(`codex_manager_menu_error error=${formatRuntimeError(error)}`);
+    }
+    const accountLabel = accountContext && accountContext.activeAccount
+      ? accountContext.activeAccount.label
+      : "none";
+
+    if (this.isPaused()) {
+      return [
+        "Bot dang tam dung.",
+        "Gui /start de bat lai.",
+        `Workspace: ${status.cwd}`,
+        `Model: ${status.model}`,
+        `Mode: ${status.mode}`,
+        `Permission: ${status.accessMode || "default"}`,
+        `Account: ${accountLabel}`,
+      ].join("\n");
+    }
+
+    return [
+      "Menu san sang.",
+      `Workspace: ${status.cwd}`,
+      `Model: ${status.model}`,
+      `Mode: ${status.mode}`,
+      `Permission: ${status.accessMode || "default"}`,
+      `Account: ${accountLabel}`,
+      "",
+      "Gui prompt truc tiep de noi chuyen voi Codex CLI.",
+    ].join("\n");
+  }
+
   async switchAccountForUser(userId, selector) {
     this.rememberActiveUser(userId);
     const account = this.resolveAccountSelection(selector);
@@ -2043,6 +2365,15 @@ class TelegramCodexBridge {
     if (input === "/help") {
       return { text: this.consoleServer.buildConsoleHelp(), userId };
     }
+    if (input === "/start") {
+      if (this.isPaused()) {
+        return { text: await this.resumeBridgeForUser(userId), userId };
+      }
+      return { text: this.replyMainMenuText(userId), userId };
+    }
+    if (input === "/shutdown") {
+      return { text: await this.pauseBridge(userId), userId };
+    }
     if (input === "/status") {
       return { text: await this.buildStatusTextForUser(userId), userId };
     }
@@ -2054,9 +2385,14 @@ class TelegramCodexBridge {
       };
     }
     if (input === "/workspace") {
-      const runtime = this.getRuntime(userId);
       return {
-        text: formatWorkspaceText(runtime.cwd, runtime.makeWorkspaceChoices()),
+        text: formatWorkspaceText(this.getStatusSnapshotForUser(userId).cwd, this.makeWorkspaceChoicesForUser(userId)),
+        userId,
+      };
+    }
+    if (this.isPaused()) {
+      return {
+        text: this.buildPausedTextForUser(userId),
         userId,
       };
     }
@@ -2133,6 +2469,8 @@ class TelegramCodexBridge {
   }
 
   async start() {
+    syncFlagFile(PAUSED_FLAG_FILE, this.isPaused(), JSON.stringify(getBridgePauseState(), null, 2));
+    syncFlagFile(SHUTDOWN_FLAG_FILE, false);
     const me = await this.api.getMe();
     await this.api.setMyCommands();
     await this.consoleServer.start();
@@ -2157,6 +2495,7 @@ class TelegramCodexBridge {
 
   async stop() {
     this.stopping = true;
+    syncFlagFile(SHUTDOWN_FLAG_FILE, true, new Date().toISOString());
     await this.consoleServer.stop();
     for (const runtime of this.runtimes.values()) {
       runtime.shutdown();
@@ -2228,6 +2567,13 @@ class TelegramCodexBridge {
       return;
     }
 
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
+
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
@@ -2241,6 +2587,12 @@ class TelegramCodexBridge {
 
     switch (command.toLowerCase()) {
     case "/start":
+      if (isApprovedUser(userId) && this.isPaused()) {
+        await this.api.sendMessage(chatId, await this.resumeBridgeForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       if (isApprovedUser(userId)) {
         await this.replyMainMenu(chatId, userId);
       } else {
@@ -2271,7 +2623,7 @@ class TelegramCodexBridge {
           `Ma pair cua ban: ${code}`,
           "",
           "Tren may local, chay:",
-          `node .\\telegram-codex-bridge\\index.js approve ${code}`,
+          `approve-pair.cmd ${code}`,
         ].join("\n"), {
           reply_markup: buildReplyKeyboard(),
         });
@@ -2290,6 +2642,16 @@ class TelegramCodexBridge {
       if (!await this.ensureApproved(chatId, userId, true)) {
         return;
       }
+      if (this.isPaused()) {
+        if (!argument) {
+          await this.replyPermissions(chatId, userId);
+        } else {
+          await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+            reply_markup: buildReplyKeyboard(),
+          });
+        }
+        return;
+      }
       if (!argument) {
         await this.replyPermissions(chatId, userId);
         return;
@@ -2305,6 +2667,12 @@ class TelegramCodexBridge {
       if (!await this.ensureApproved(chatId, userId, true)) {
         return;
       }
+      if (this.isPaused()) {
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       if (!argument) {
         await this.api.sendMessage(chatId, "Gui theo mau: /set_workspace D:\\duong_dan\\toi\\project");
         return;
@@ -2318,6 +2686,12 @@ class TelegramCodexBridge {
       if (!await this.ensureApproved(chatId, userId, true)) {
         return;
       }
+      if (this.isPaused()) {
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       if (!argument) {
         await this.api.sendMessage(chatId, "Gui theo mau: /switch_acc 1");
         return;
@@ -2327,13 +2701,39 @@ class TelegramCodexBridge {
       });
       return;
     case "/new_session":
+      if (this.isPaused()) {
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       await this.replyNewSession(chatId, userId);
       return;
     case "/restart":
+      if (this.isPaused()) {
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       await this.replyRestart(chatId, userId);
       return;
     case "/stop":
+      if (this.isPaused()) {
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       await this.handleStop(chatId, userId);
+      return;
+    case "/shutdown":
+      if (!await this.ensureApproved(chatId, userId, true)) {
+        return;
+      }
+      await this.api.sendMessage(chatId, await this.pauseBridge(userId), {
+        reply_markup: buildReplyKeyboard(),
+      });
       return;
     default:
       await this.api.sendMessage(chatId, "Lenh khong duoc ho tro. Gui /help de xem danh sach lenh.");
@@ -2359,6 +2759,13 @@ class TelegramCodexBridge {
     }
 
     try {
+      if (this.isPaused() && !["menu:main", "menu:status", "menu:permission", "menu:accounts"].includes(data)) {
+        await this.api.answerCallbackQuery(query.id, "Bot dang tam dung.");
+        await this.api.sendMessage(chatId, this.buildPausedTextForUser(userId), {
+          reply_markup: buildReplyKeyboard(),
+        });
+        return;
+      }
       if (data === "menu:main") {
         await this.api.answerCallbackQuery(query.id, "Mo menu");
         await this.replyMainMenu(chatId, userId);
@@ -2477,19 +2884,7 @@ class TelegramCodexBridge {
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
-    const runtime = this.getRuntime(userId);
-    const status = runtime.getStatus();
-    const accountContext = resolveActiveCodexManagerAccount();
-    await this.api.sendMessage(chatId, [
-      "Menu san sang.",
-      `Workspace: ${status.cwd}`,
-      `Model: ${status.model}`,
-      `Mode: ${status.mode}`,
-      `Permission: ${status.accessMode}`,
-      `Account: ${accountContext && accountContext.activeAccount ? accountContext.activeAccount.label : "none"}`,
-      "",
-      "Gui prompt truc tiep de noi chuyen voi Codex CLI.",
-    ].join("\n"), {
+    await this.api.sendMessage(chatId, this.replyMainMenuText(userId), {
       reply_markup: buildReplyKeyboard(),
     });
   }
@@ -2526,9 +2921,20 @@ class TelegramCodexBridge {
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
-    const runtime = this.getRuntime(userId);
-    await this.api.sendMessage(chatId, `Model hien tai: ${runtime.model}`, {
-      reply_markup: buildModelsKeyboard(runtime.model),
+    const status = this.getStatusSnapshotForUser(userId);
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, [
+        "Bot dang tam dung. Gui /start de bat lai neu muon doi model.",
+        `Model hien tai: ${status.model}`,
+        "",
+        ...MODEL_OPTIONS.map((option) => `- ${option.id}`),
+      ].join("\n"), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
+    await this.api.sendMessage(chatId, `Model hien tai: ${status.model}`, {
+      reply_markup: buildModelsKeyboard(status.model),
     });
   }
 
@@ -2536,13 +2942,26 @@ class TelegramCodexBridge {
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
-    const runtime = this.getRuntime(userId);
-    await this.api.sendMessage(chatId, [
-      `Mode hien tai: ${runtime.mode}`,
+    const status = this.getStatusSnapshotForUser(userId);
+    const text = [
+      `Mode hien tai: ${status.mode}`,
       "",
       ...MODE_OPTIONS.map((option) => `- ${option.label}: ${option.description}`),
+    ].join("\n");
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, [
+        "Bot dang tam dung. Gui /start de bat lai neu muon doi mode.",
+        "",
+        text,
+      ].join("\n"), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
+    await this.api.sendMessage(chatId, [
+      text,
     ].join("\n"), {
-      reply_markup: buildModesKeyboard(runtime.mode),
+      reply_markup: buildModesKeyboard(status.mode),
     });
   }
 
@@ -2550,13 +2969,26 @@ class TelegramCodexBridge {
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
-    const runtime = this.getRuntime(userId);
-    await this.api.sendMessage(chatId, [
-      `Permission hien tai: ${runtime.accessMode}`,
+    const status = this.getStatusSnapshotForUser(userId);
+    const text = [
+      `Permission hien tai: ${status.accessMode || "default"}`,
       "",
       ...ACCESS_MODE_OPTIONS.map((option) => `- ${option.id}: ${option.description}`),
+    ].join("\n");
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, [
+        "Bot dang tam dung. Gui /start de bat lai neu muon doi permission.",
+        "",
+        text,
+      ].join("\n"), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
+    await this.api.sendMessage(chatId, [
+      text,
     ].join("\n"), {
-      reply_markup: buildPermissionsKeyboard(runtime.accessMode),
+      reply_markup: buildPermissionsKeyboard(status.accessMode || "default"),
     });
   }
 
@@ -2564,10 +2996,20 @@ class TelegramCodexBridge {
     if (!await this.ensureApproved(chatId, userId, true)) {
       return;
     }
-    const runtime = this.getRuntime(userId);
-    const choices = runtime.makeWorkspaceChoices();
-    await this.api.sendMessage(chatId, formatWorkspaceText(runtime.cwd, choices), {
-      reply_markup: buildWorkspaceKeyboard(choices, runtime.cwd),
+    const status = this.getStatusSnapshotForUser(userId);
+    const choices = this.makeWorkspaceChoicesForUser(userId);
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, [
+        "Bot dang tam dung. Gui /start de bat lai truoc khi doi workspace.",
+        "",
+        formatWorkspaceText(status.cwd, choices),
+      ].join("\n"), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
+    await this.api.sendMessage(chatId, formatWorkspaceText(status.cwd, choices), {
+      reply_markup: buildWorkspaceKeyboard(choices, status.cwd),
     });
   }
 
@@ -2576,6 +3018,16 @@ class TelegramCodexBridge {
       return;
     }
     const { accounts, activeAccountId } = this.listAccountsForUser();
+    if (this.isPaused()) {
+      await this.api.sendMessage(chatId, [
+        "Bot dang tam dung. Gui /start de bat lai truoc khi doi account.",
+        "",
+        formatAccountsText(accounts, activeAccountId),
+      ].join("\n"), {
+        reply_markup: buildReplyKeyboard(),
+      });
+      return;
+    }
     await this.api.sendMessage(chatId, formatAccountsText(accounts, activeAccountId), {
       reply_markup: buildAccountsKeyboard(accounts, activeAccountId),
     });
@@ -2621,6 +3073,15 @@ class TelegramCodexBridge {
 
   async runTurnForUser(userId, prompt, { chatId = null, origin = "telegram" } = {}) {
     this.rememberActiveUser(userId);
+    if (this.isPaused()) {
+      const pausedText = this.buildPausedTextForUser(userId);
+      if (chatId) {
+        await this.api.sendMessage(chatId, pausedText, {
+          reply_markup: buildReplyKeyboard(),
+        });
+      }
+      throw new Error(pausedText);
+    }
     const runtime = this.getRuntime(userId);
     if (runtime.activeTurnId) {
       if (chatId) {
@@ -2775,7 +3236,7 @@ class TelegramCodexBridge {
 
 async function runApproveCommand(pairCode) {
   if (!coerceTrimmedString(pairCode)) {
-    throw new Error("Missing pairing code. Usage: node .\\index.js approve PAIR_CODE");
+    throw new Error("Missing pairing code. Usage: approve-pair.cmd PAIR_CODE or node .\\src\\index.js approve PAIR_CODE");
   }
   const result = approvePairingCode(pairCode);
   if (!result.ok) {
